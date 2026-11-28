@@ -4,27 +4,35 @@
  * labeled with its id, whoever started them: this panel, or the agent of a
  * thread that builds on Limrun (the server's proxy labels it).
  */
-import { useEffect, useMemo, useState } from "react";
-import { useBbNavigate } from "@get-bb/plugin-sdk/app";
-import { RemoteControl, type RemoteControlConnectionState } from "@limrun/ui/lite";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { experimental_useTabVisible as useTabVisible, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import type { RemoteControlConnectionState } from "@limrun/ui/core";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 
 import type { DeviceDto } from "../src/contract";
+import { FlatStreamView } from "./FlatStreamView";
 import { deviceMinutes, deviceName, isLive, minutes, stateLabel } from "./format";
 import { errorText, useLimrunQuery, useLimrunRpc, useNow } from "./hooks";
 
 export function DevicePanel({ threadId }: { threadId: string }) {
   const rpc = useLimrunRpc();
+  const tabVisible = useTabVisible();
   const state = useLimrunQuery(() => rpc.call("thread_state", { threadId }), {
     threadId,
     pollMs: 10_000,
+    pollPaused: !tabVisible,
     deps: [rpc, threadId],
   });
-  const overview = useLimrunQuery(() => rpc.call("overview"), { threadId: null, deps: [rpc] });
+  const overview = useLimrunQuery(() => rpc.call("overview"), { threadId: null, scope: "global", deps: [rpc] });
   const mode = useLimrunQuery(() => rpc.call("thread_mode", { threadId }), { threadId, deps: [rpc, threadId] });
+  const wasVisible = useRef(tabVisible);
+  useEffect(() => {
+    if (tabVisible && !wasVisible.current) state.refetch();
+    wasVisible.current = tabVisible;
+  }, [tabVisible, state.refetch]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -248,7 +256,7 @@ function Stream({ threadId, device }: { threadId: string; device: DeviceDto }) {
   }
   return (
     <div className="absolute inset-0 p-3">
-      <RemoteControl
+      <FlatStreamView
         url={credentials.url}
         token={credentials.token}
         className="limrun-stream h-full w-full"

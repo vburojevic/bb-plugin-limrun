@@ -7,7 +7,12 @@
  * accident. `stream()` is the one method that returns a token, and only the
  * stream-only token when Limrun provides one.
  */
-import Limrun, { APIError } from "@limrun/api";
+import Limrun, {
+  APIConnectionError,
+  APIConnectionTimeoutError,
+  APIError,
+  APIUserAbortError,
+} from "@limrun/api";
 
 import { installOf, threadOf } from "./labels";
 
@@ -112,10 +117,57 @@ export class LimrunFailure extends Error {
   }
 }
 
+function connectionDetail(error: APIConnectionError): string | null {
+  let current: unknown = error.cause;
+  const seen = new Set<unknown>();
+  let fallbackMessage: string | null = null;
+  while (current !== null && current !== undefined && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const record = current as { code?: unknown; message?: unknown; cause?: unknown };
+    if (typeof record.code === "string" && record.code.length > 0) return record.code;
+    if (typeof record.message === "string") {
+      const msg = record.message.trim();
+      if (msg.length > 0 && !/^fetch failed$/i.test(msg)) fallbackMessage = msg;
+    }
+    current = record.cause;
+  }
+  if (fallbackMessage !== null) return fallbackMessage;
+  const own = error.message.trim();
+  if (own.length > 0 && own !== "Connection error.") return own;
+  return null;
+}
+
 export function describeFailure(cause: unknown): LimrunFailure {
   if (cause instanceof LimrunFailure) return cause;
+  // In @limrun/api, timeout, abort and connection errors subclass APIError with
+  // status === undefined; handle them before HTTP status checks so they never
+  // fall through as "HTTP ?".
+  if (cause instanceof APIConnectionTimeoutError) {
+    return new LimrunFailure("The Limrun request timed out. Try again shortly.", "unavailable");
+  }
+  if (cause instanceof APIUserAbortError) {
+    return new LimrunFailure("The Limrun request was cancelled.", "failed");
+  }
+  if (cause instanceof APIConnectionError) {
+    const detail = connectionDetail(cause);
+    return new LimrunFailure(
+      detail === null
+        ? "Could not reach Limrun. Check the network connection."
+        : `Could not reach Limrun (${detail}). Check the network connection.`,
+      "unavailable",
+    );
+  }
   if (cause instanceof APIError) {
     const status = cause.status;
+    if (status === undefined) {
+      const detail = cause.message.trim();
+      return new LimrunFailure(
+        detail.length > 0 && detail !== "(no status code or body)"
+          ? `Could not reach Limrun (${detail}). Check the network connection.`
+          : "Could not reach Limrun. Check the network connection.",
+        "unavailable",
+      );
+    }
     if (status === 401 || status === 403) {
       return new LimrunFailure(
         "Limrun rejected this API key. Check it at console.limrun.com under Settings, API Keys, and paste it again on bb's Limrun page.",
@@ -124,12 +176,15 @@ export function describeFailure(cause: unknown): LimrunFailure {
     }
     if (status === 404) return new LimrunFailure("That Limrun instance no longer exists.", "not-found");
     if (status === 429) return new LimrunFailure("Limrun is rate limiting requests. Try again in a minute.", "rate-limited");
-    if (status !== undefined && status >= 500) {
+    if (status >= 500) {
       return new LimrunFailure(`Limrun is having trouble (HTTP ${status}). Try again shortly.`, "unavailable");
     }
-    return new LimrunFailure(`Limrun refused the request (HTTP ${status ?? "?"}).`, "failed");
+    return new LimrunFailure(`Limrun refused the request (HTTP ${status}).`, "failed");
   }
-  if (cause instanceof Error && /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT/i.test(cause.message)) {
+  if (
+    cause instanceof Error &&
+    /fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ECONNRESET|EAI_AGAIN|UND_ERR_/i.test(cause.message)
+  ) {
     return new LimrunFailure("Could not reach Limrun. Check the network connection.", "unavailable");
   }
   return new LimrunFailure("The Limrun request failed.", "failed");

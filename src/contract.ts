@@ -48,7 +48,7 @@ const usageSchema = z.object({ from: z.string(), to: z.string(), ios: totalsSche
 
 export const rpcContract = defineRpcContract({
   overview: {
-    input: z.null(),
+    input: z.object({ fresh: z.boolean().optional() }).strict().nullable().optional(),
     output: z.object({
       connected: z.boolean(),
       keySource: z.enum(["bb", "env", "lim-config"]).nullable(),

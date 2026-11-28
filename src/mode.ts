@@ -108,4 +108,36 @@ export function createModeStore(db: Database.Database, now: () => number = Date.
   };
 }
 
+export const OWNED_THREAD_MIGRATIONS = [
+  `CREATE TABLE owned_threads (
+     thread_id TEXT PRIMARY KEY,
+     seen_at INTEGER NOT NULL
+   )`,
+];
+
+export interface OwnedThreadStore {
+  has(threadId: string): boolean;
+  add(threadId: string): void;
+  delete(threadId: string): void;
+}
+
+export function createOwnedThreadStore(db: Database.Database, now: () => number = Date.now): OwnedThreadStore {
+  return {
+    has(threadId: string): boolean {
+      return db.prepare(`SELECT 1 FROM owned_threads WHERE thread_id = ?`).get(threadId) !== undefined;
+    },
+
+    add(threadId: string): void {
+      db.prepare(
+        `INSERT INTO owned_threads (thread_id, seen_at) VALUES (?, ?)
+         ON CONFLICT(thread_id) DO UPDATE SET seen_at = excluded.seen_at`,
+      ).run(threadId, now());
+    },
+
+    delete(threadId: string): void {
+      db.prepare(`DELETE FROM owned_threads WHERE thread_id = ?`).run(threadId);
+    },
+  };
+}
+
 export type ModeStore = ReturnType<typeof createModeStore>;

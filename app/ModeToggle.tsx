@@ -28,7 +28,7 @@ const TITLES = {
 export function ModeToggle() {
   const { scope } = useComposer();
   const rpc = useLimrunRpc();
-  const overview = useLimrunQuery(() => rpc.call("overview"), { threadId: null, deps: [rpc] });
+  const overview = useLimrunQuery(() => rpc.call("overview"), { threadId: null, scope: "global", deps: [rpc] });
   if (overview.data !== null && !overview.data.connected) return <ConnectPill />;
   if (scope.kind === "thread") return <ThreadToggle threadId={scope.threadId} />;
   if (scope.kind === "new-thread" && scope.projectId !== null) return <NewThreadToggle projectId={scope.projectId} />;
@@ -128,6 +128,7 @@ function NewThreadToggle({ projectId }: { projectId: string }) {
   // The mark lapses after 30 minutes; asking again each minute keeps the pill honest.
   const mode = useLimrunQuery(() => rpc.call("pending_mode", { projectId }), {
     threadId: null,
+    scope: "global",
     pollMs: 60_000,
     deps: [rpc, projectId],
   });
