@@ -15,8 +15,17 @@ import { errorText, useLimrunQuery, useLimrunRpc, useNow } from "./hooks";
 
 export function OrgPage() {
   const rpc = useLimrunRpc();
-  const overview = useLimrunQuery(() => rpc.call("overview"), { threadId: null, deps: [rpc] });
-  const org = useLimrunQuery(() => rpc.call("org"), { threadId: null, pollMs: 30_000, deps: [rpc] });
+  const overview = useLimrunQuery(() => rpc.call("overview", { fresh: true }), {
+    threadId: null,
+    scope: "global",
+    deps: [rpc],
+  });
+  const org = useLimrunQuery(() => rpc.call("org"), {
+    threadId: null,
+    scope: "any",
+    pollMs: 30_000,
+    deps: [rpc],
+  });
   const now = useNow(true, 30_000);
 
   return (

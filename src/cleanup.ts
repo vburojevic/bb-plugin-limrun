@@ -47,11 +47,9 @@ export async function stopThreadDevices(
   log: CleanupLog,
   reason: string,
 ): Promise<number> {
-  const devices: Device[] = [];
-  for (const kind of KINDS) {
-    devices.push(...(await gateway.list(kind, { labelSelector: threadSelector(threadId), live: true })));
-  }
-  return removeAll(gateway, devices, log, reason);
+  const selector = threadSelector(threadId);
+  const lists = await Promise.all(KINDS.map((kind) => gateway.list(kind, { labelSelector: selector, live: true })));
+  return removeAll(gateway, lists.flat(), log, reason);
 }
 
 export async function sweep(
@@ -59,11 +57,11 @@ export async function sweep(
   installId: string,
   threadState: (threadId: string) => Promise<ThreadState>,
   log: CleanupLog,
+  onOpenThread?: (threadId: string) => void,
 ): Promise<number> {
-  const devices: Device[] = [];
-  for (const kind of KINDS) {
-    devices.push(...(await gateway.list(kind, { labelSelector: `${INSTALL_LABEL}=${installId}`, live: true })));
-  }
+  const selector = `${INSTALL_LABEL}=${installId}`;
+  const lists = await Promise.all(KINDS.map((kind) => gateway.list(kind, { labelSelector: selector, live: true })));
+  const devices = lists.flat();
   const states = new Map<string, ThreadState>();
   const doomed: Device[] = [];
   for (const device of devices) {
@@ -75,7 +73,48 @@ export async function sweep(
       state = await threadState(device.threadId);
       states.set(device.threadId, state);
     }
-    if (state === "archived" || state === "gone") doomed.push(device);
+    if (state === "archived" || state === "gone") {
+      doomed.push(device);
+    } else if (state === "open") {
+      onOpenThread?.(device.threadId);
+    }
   }
   return removeAll(gateway, doomed, log, "sweep");
+}
+
+export interface ThreadGoneDeps {
+  isKnownMode(threadId: string): boolean;
+  forgetMode(threadId: string): void;
+  hasRuns(threadId: string): boolean;
+  hasKnownDevice(threadId: string): boolean;
+  threadGone(threadId: string, reason: string): Promise<number>;
+  refreshFollower(): void;
+  log: CleanupLog;
+}
+
+/**
+ * Handles `thread.archived` and `thread.deleted`, skipping threads that never
+ * touched Limrun so unrelated thread churn fires zero Limrun API calls.
+ */
+export async function handleThreadGone(
+  threadId: string,
+  reason: string,
+  forget: boolean,
+  deps: ThreadGoneDeps,
+): Promise<boolean> {
+  const known = deps.isKnownMode(threadId);
+  const relevant = known || deps.hasKnownDevice(threadId) || deps.hasRuns(threadId);
+  if (forget && known) deps.forgetMode(threadId);
+  if (!relevant) return false;
+  try {
+    await deps.threadGone(threadId, reason);
+  } catch (cause) {
+    deps.log.warn("could not stop a thread's devices", {
+      threadId,
+      reason,
+      error: cause instanceof Error ? cause.message : String(cause),
+    });
+  }
+  deps.refreshFollower();
+  return true;
 }

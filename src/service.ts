@@ -45,6 +45,7 @@ export interface ServiceDeps {
 
 const NO_KEY = "No Limrun API key yet. Paste one on bb's Limrun page.";
 const DEVICE_CACHE_MS = 4_000;
+export const CONNECTION_CACHE_MS = 60_000;
 
 function isLive(device: Device): boolean {
   return (LIVE_STATES as readonly string[]).includes(device.state);
@@ -61,14 +62,29 @@ export function createService(deps: ServiceDeps) {
   let gatewayFor: { key: string; gateway: LimrunGateway } | null = null;
   const deviceCache = new Map<string, { at: number; devices: Device[] }>();
   const starting = new Map<string, Promise<Device>>();
+  const ownedThreads = new Set<string>();
+  let connectionCache: { at: number; value: Connection } | null = null;
+  let connectionInFlight: Promise<Connection> | null = null;
+  let connectionEpoch = 0;
 
-  async function gateway(): Promise<LimrunGateway> {
-    const resolved = await deps.resolveKey();
-    if (resolved === null) throw new LimrunFailure(NO_KEY, "key-rejected");
+  function gatewayForResolved(resolved: ResolvedKey): LimrunGateway {
     if (gatewayFor === null || gatewayFor.key !== resolved.key) {
       gatewayFor = { key: resolved.key, gateway: deps.makeGateway(resolved.key) };
     }
     return gatewayFor.gateway;
+  }
+
+  async function gateway(): Promise<LimrunGateway> {
+    const resolved = await deps.resolveKey();
+    if (resolved === null) throw new LimrunFailure(NO_KEY, "key-rejected");
+    return gatewayForResolved(resolved);
+  }
+
+  function invalidateConnection() {
+    connectionEpoch += 1;
+    connectionCache = null;
+    connectionInFlight = null;
+    gatewayFor = null;
   }
 
   function changed(threadId: string | null) {
@@ -81,10 +97,12 @@ export function createService(deps: ServiceDeps) {
     if (!fresh && cached !== undefined && now() - cached.at < DEVICE_CACHE_MS) return cached.devices;
     const limrun = await gateway();
     const selector = threadSelector(threadId);
-    const devices = [
-      ...(await limrun.list("ios", { labelSelector: selector, max: 50 })),
-      ...(await limrun.list("xcode", { labelSelector: selector, max: 50 })),
-    ].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    const [ios, xcode] = await Promise.all([
+      limrun.list("ios", { labelSelector: selector, max: 50 }),
+      limrun.list("xcode", { labelSelector: selector, max: 50 }),
+    ]);
+    const devices = [...ios, ...xcode].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    if (devices.some(isLive)) ownedThreads.add(threadId);
     deviceCache.set(threadId, { at: now(), devices });
     return devices;
   }
@@ -97,17 +115,55 @@ export function createService(deps: ServiceDeps) {
     return device;
   }
 
+  function isStarting(threadId: string): ("iphone" | "ipad")[] {
+    return (["iphone", "ipad"] as const).filter((model) => starting.has(`${threadId}:${model}`));
+  }
+
   return {
-    async connection(): Promise<Connection> {
-      const resolved = await deps.resolveKey();
-      if (resolved === null) return { connected: false, keySource: null, error: NO_KEY };
-      try {
-        await (await gateway()).list("ios", { live: true, max: 1 });
-        return { connected: true, keySource: resolved.source, error: null };
-      } catch (cause) {
-        return { connected: false, keySource: resolved.source, error: describeFailure(cause).message };
+    async connection(options?: { fresh?: boolean }): Promise<Connection> {
+      const fresh = options?.fresh === true;
+      if (!fresh) {
+        if (connectionCache !== null && now() - connectionCache.at < CONNECTION_CACHE_MS) {
+          return connectionCache.value;
+        }
+        if (connectionInFlight !== null) {
+          return connectionInFlight;
+        }
+      } else {
+        connectionEpoch += 1;
+        connectionCache = null;
       }
+      const epoch = connectionEpoch;
+      const run = async (): Promise<Connection> => {
+        try {
+          const resolved = await deps.resolveKey();
+          let value: Connection;
+          if (resolved === null) {
+            value = { connected: false, keySource: null, error: NO_KEY };
+          } else {
+            try {
+              await gatewayForResolved(resolved).list("ios", { live: true, max: 1 });
+              value = { connected: true, keySource: resolved.source, error: null };
+            } catch (cause) {
+              value = { connected: false, keySource: resolved.source, error: describeFailure(cause).message };
+            }
+          }
+          if (epoch === connectionEpoch) {
+            connectionCache = { at: now(), value };
+          }
+          return value;
+        } finally {
+          if (epoch === connectionEpoch) {
+            connectionInFlight = null;
+          }
+        }
+      };
+      const probe = run();
+      connectionInFlight = probe;
+      return probe;
     },
+
+    invalidateConnection,
 
     async threadState(threadId: string): Promise<{ devices: Device[] }> {
       const devices = await threadDevices(threadId);
@@ -124,6 +180,7 @@ export function createService(deps: ServiceDeps) {
       const key = `${threadId}:${model}`;
       const inFlight = starting.get(key);
       if (inFlight !== undefined) return inFlight;
+      ownedThreads.add(threadId);
       const work = (async () => {
         const title = await deps.threadTitle(threadId);
         const device = await (await gateway()).createIos({
@@ -144,8 +201,14 @@ export function createService(deps: ServiceDeps) {
       }
     },
 
-    isStarting(threadId: string): ("iphone" | "ipad")[] {
-      return (["iphone", "ipad"] as const).filter((model) => starting.has(`${threadId}:${model}`));
+    isStarting,
+
+    noteThreadDevice(threadId: string): void {
+      if (isThreadId(threadId)) ownedThreads.add(threadId);
+    },
+
+    hasKnownDevice(threadId: string): boolean {
+      return ownedThreads.has(threadId) || isStarting(threadId).length > 0;
     },
 
     /** Stops one of a thread's devices. */
@@ -218,7 +281,13 @@ export function createService(deps: ServiceDeps) {
           limrun.list("ios", { live: true, max: 100 }),
           limrun.list("xcode", { live: true, max: 100 }),
         ]);
-        return { today, month, live: [...ios, ...xcode], error: null };
+        const live = [...ios, ...xcode];
+        for (const device of live) {
+          if (device.threadId !== null && device.installId === deps.installId) {
+            ownedThreads.add(device.threadId);
+          }
+        }
+        return { today, month, live, error: null };
       } catch (cause) {
         return { today: null, month: null, live: [], error: describeFailure(cause).message };
       }
@@ -228,12 +297,15 @@ export function createService(deps: ServiceDeps) {
     async threadGone(threadId: string, reason: string): Promise<number> {
       if (!isThreadId(threadId)) return 0;
       const stopped = await stopThreadDevices(await gateway(), threadId, deps.log, reason);
+      if (isStarting(threadId).length === 0) ownedThreads.delete(threadId);
       if (stopped > 0) changed(threadId);
       return stopped;
     },
 
     async sweep(): Promise<number> {
-      const stopped = await sweep(await gateway(), deps.installId, deps.threadState, deps.log);
+      const stopped = await sweep(await gateway(), deps.installId, deps.threadState, deps.log, (threadId) => {
+        ownedThreads.add(threadId);
+      });
       if (stopped > 0) changed(null);
       return stopped;
     },

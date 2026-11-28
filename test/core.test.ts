@@ -1,12 +1,20 @@
 import Database from "better-sqlite3";
-import { describe, expect, it } from "vitest";
+import {
+  APIConnectionError,
+  APIConnectionTimeoutError,
+  APIError,
+  APIUserAbortError,
+} from "@limrun/api";
+import { describe, expect, it, vi } from "vitest";
 
-import { stopThreadDevices, sweep } from "../src/cleanup";
+import { handleThreadGone, stopThreadDevices, sweep } from "../src/cleanup";
 import { parseLimConfig, resolveApiKey } from "../src/key";
 import { threadOf } from "../src/labels";
+import { describeFailure, type LimrunGateway } from "../src/limrun";
+import { MODE_MIGRATIONS, createModeStore } from "../src/mode";
 import { MIGRATIONS, createRunStore, statusOf, LOST_AFTER_MS } from "../src/runs";
 import { limrunCli } from "../src/cli";
-import { createService } from "../src/service";
+import { CONNECTION_CACHE_MS, createService } from "../src/service";
 import { createFakeGateway, stored } from "./fake-gateway";
 
 const quiet = { info() {}, warn() {} };
@@ -222,5 +230,251 @@ describe("service", () => {
     await expect(svc.stopLabeledDevice("ios_person")).rejects.toThrow(/only stops devices labeled/);
   });
 
+  it("caches connection() for the TTL, deduplicates concurrent probes, and invalidates on demand", async () => {
+    const db = new Database(":memory:");
+    for (const statement of MIGRATIONS) db.exec(statement);
+    const clock = { now: 1_000_000 };
+    let key: { key: string; source: "bb" | "env" } | null = { key: "lim_one", source: "env" };
+    let listCalls = 0;
+    let releaseFirst!: () => void;
+    let gate: Promise<void> | null = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const fake = createFakeGateway();
+    const slowGateway: LimrunGateway = {
+      ...fake.gateway,
+      async list(kind, options) {
+        listCalls += 1;
+        if (gate !== null) {
+          const pending = gate;
+          gate = null;
+          await pending;
+        }
+        return fake.gateway.list(kind, options);
+      },
+    };
 
+    const svc = createService({
+      resolveKey: async () => key,
+      makeGateway: () => slowGateway,
+      runs: createRunStore(db),
+      installId: "me",
+      threadTitle: async () => null,
+      threadState: async () => "open",
+      publish: () => {},
+      log: quiet,
+      now: () => clock.now,
+    });
+
+    // Three concurrent callers share one single-flight probe.
+    const pending = Promise.all([svc.connection(), svc.connection(), svc.connection()]);
+    releaseFirst();
+    const [a, b, c] = await pending;
+    expect(a).toEqual({ connected: true, keySource: "env", error: null });
+    expect(b).toEqual(a);
+    expect(c).toEqual(a);
+    expect(listCalls).toBe(1);
+
+    // Within TTL: served from cache with 0 API calls.
+    clock.now += CONNECTION_CACHE_MS - 1;
+    expect(await svc.connection()).toEqual(a);
+    expect(listCalls).toBe(1);
+
+    // Explicit fresh probe bypasses cache.
+    expect(await svc.connection({ fresh: true })).toEqual(a);
+    expect(listCalls).toBe(2);
+
+    // Explicit invalidation (as on set_api_key / clear_api_key) forces re-check.
+    key = { key: "lim_two", source: "bb" };
+    svc.invalidateConnection();
+    expect(await svc.connection()).toEqual({ connected: true, keySource: "bb", error: null });
+    expect(listCalls).toBe(3);
+
+    // Past TTL: re-probes automatically.
+    clock.now += CONNECTION_CACHE_MS + 1;
+    expect(await svc.connection()).toEqual({ connected: true, keySource: "bb", error: null });
+    expect(listCalls).toBe(4);
+  });
+
+  it("does not let a stale in-flight connection probe overwrite a newer invalidation", async () => {
+    const db = new Database(":memory:");
+    for (const statement of MIGRATIONS) db.exec(statement);
+    let key: { key: string; source: "bb" | "env" } | null = { key: "lim_old", source: "env" };
+    let releaseStale!: () => void;
+    let first = true;
+    const fake = createFakeGateway();
+    const svc = createService({
+      resolveKey: async () => key,
+      makeGateway: () => ({
+        ...fake.gateway,
+        async list(kind, options) {
+          if (first) {
+            first = false;
+            await new Promise<void>((resolve) => {
+              releaseStale = resolve;
+            });
+          }
+          return fake.gateway.list(kind, options);
+        },
+      }),
+      runs: createRunStore(db),
+      installId: "me",
+      threadTitle: async () => null,
+      threadState: async () => "open",
+      publish: () => {},
+      log: quiet,
+    });
+
+    const stalePromise = svc.connection();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    key = null;
+    svc.invalidateConnection();
+    const freshResult = await svc.connection();
+    expect(freshResult.connected).toBe(false);
+    releaseStale();
+    await stalePromise;
+    // Cache must still hold the post-invalidation disconnected state, not the stale probe.
+    expect((await svc.connection()).connected).toBe(false);
+  });
+
+  it("fetches ios and xcode lists in parallel in threadState", async () => {
+    const db = new Database(":memory:");
+    for (const statement of MIGRATIONS) db.exec(statement);
+    const started: string[] = [];
+    let bothStarted!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      bothStarted = resolve;
+    });
+    const fake = createFakeGateway([
+      stored({ id: "ios_p", labels: { "bb-thread": "thr_par" } }),
+      stored({ id: "xcode_p", labels: { "bb-thread": "thr_par" } }),
+    ]);
+    const svc = createService({
+      resolveKey: async () => ({ key: "lim_test", source: "env" }),
+      makeGateway: () => ({
+        ...fake.gateway,
+        async list(kind, options) {
+          started.push(kind);
+          if (started.length === 2) bothStarted();
+          // Sequential calls would deadlock waiting for the second kind to start.
+          await barrier;
+          return fake.gateway.list(kind, options);
+        },
+      }),
+      runs: createRunStore(db),
+      installId: "me",
+      threadTitle: async () => null,
+      threadState: async () => "open",
+      publish: () => {},
+      log: quiet,
+    });
+
+    const state = await svc.threadState("thr_par");
+    expect(started.sort()).toEqual(["ios", "xcode"]);
+    expect(state.devices.map((d) => d.id).sort()).toEqual(["ios_p", "xcode_p"]);
+  });
+
+  it("gates thread.archived and thread.deleted to Limrun-relevant threads (0 API calls for unrelated threads)", async () => {
+    const db = new Database(":memory:");
+    for (const statement of [...MIGRATIONS.slice(0, 3), ...MODE_MIGRATIONS, ...MIGRATIONS.slice(3)]) db.exec(statement);
+    const runs = createRunStore(db);
+    const modes = createModeStore(db);
+    const seed = createFakeGateway([
+      stored({ id: "ios_mode", labels: { "bb-thread": "thr_mode", "bb-install": "me" } }),
+      stored({ id: "ios_run", labels: { "bb-thread": "thr_run", "bb-install": "me" } }),
+      stored({ id: "ios_panel", labels: { "bb-thread": "thr_panel", "bb-install": "me" } }),
+    ]);
+    const svc = createService({
+      resolveKey: async () => ({ key: "lim_test", source: "env" }),
+      makeGateway: () => seed.gateway,
+      runs,
+      installId: "me",
+      threadTitle: async () => "Test",
+      threadState: async () => "open",
+      publish: () => {},
+      log: quiet,
+    });
+    const refreshFollower = vi.fn();
+    const deps = {
+      isKnownMode: (id: string) => modes.known(id),
+      forgetMode: (id: string) => modes.forget(id),
+      hasRuns: (id: string) => runs.forThread(id, 1).length > 0,
+      hasKnownDevice: (id: string) => svc.hasKnownDevice(id),
+      threadGone: (id: string, reason: string) => svc.threadGone(id, reason),
+      refreshFollower,
+      log: quiet,
+    };
+
+    // 1. Unrelated thread: 0 gateway calls, 0 follower refreshes.
+    expect(await handleThreadGone("thr_unrelated_1", "thread archived", false, deps)).toBe(false);
+    expect(await handleThreadGone("thr_unrelated_2", "thread deleted", true, deps)).toBe(false);
+    expect(seed.calls).toEqual([]);
+    expect(refreshFollower).not.toHaveBeenCalled();
+
+    // 2. Thread with Build on Limrun enabled, then deleted: forgets mode AND stops devices.
+    modes.set("thr_mode", true);
+    expect(await handleThreadGone("thr_mode", "thread deleted", true, deps)).toBe(true);
+    expect(modes.known("thr_mode")).toBe(false);
+    expect(seed.store.get("ios_mode")?.state).toBe("terminated");
+    expect(refreshFollower).toHaveBeenCalledTimes(1);
+
+    // 3. Thread with recorded build runs (no mode row): still stops devices.
+    runs.start({ id: "run_1", threadId: "thr_run", kind: "build", command: "lim xcode build ." });
+    expect(await handleThreadGone("thr_run", "thread archived", false, deps)).toBe(true);
+    expect(seed.store.get("ios_run")?.state).toBe("terminated");
+    expect(refreshFollower).toHaveBeenCalledTimes(2);
+
+    // 4. Thread where a device was started from the Limrun panel without toggling mode: stops devices.
+    const started = await svc.startDevice("thr_panel", "iphone");
+    expect(svc.hasKnownDevice("thr_panel")).toBe(true);
+    expect(await handleThreadGone("thr_panel", "thread archived", false, deps)).toBe(true);
+    expect(seed.store.get(started.id)?.state).toBe("terminated");
+    expect(seed.store.get("ios_panel")?.state).toBe("terminated");
+    expect(svc.hasKnownDevice("thr_panel")).toBe(false);
+  });
+});
+
+describe("describeFailure", () => {
+  it("formats connection, timeout, abort and status-less API errors without 'HTTP ?'", () => {
+    const timeout = describeFailure(new APIConnectionTimeoutError());
+    expect(timeout.code).toBe("unavailable");
+    expect(timeout.message).toMatch(/timed out/i);
+    expect(timeout.message).not.toContain("HTTP ?");
+
+    const dnsCause = Object.assign(new TypeError("fetch failed"), {
+      cause: Object.assign(new Error("getaddrinfo ENOTFOUND api.limrun.com"), { code: "ENOTFOUND" }),
+    });
+    const conn = describeFailure(new APIConnectionError({ cause: dnsCause }));
+    expect(conn.code).toBe("unavailable");
+    expect(conn.message).toContain("ENOTFOUND");
+    expect(conn.message).not.toContain("HTTP ?");
+
+    const plainConn = describeFailure(new APIConnectionError({ message: "Connection error." }));
+    expect(plainConn.code).toBe("unavailable");
+    expect(plainConn.message).toMatch(/Could not reach Limrun/i);
+    expect(plainConn.message).not.toContain("HTTP ?");
+
+    const aborted = describeFailure(new APIUserAbortError());
+    expect(aborted.code).toBe("failed");
+    expect(aborted.message).toMatch(/cancelled/i);
+    expect(aborted.message).not.toContain("HTTP ?");
+
+    const noStatus = describeFailure(new APIError(undefined, undefined, "socket hang up", undefined));
+    expect(noStatus.code).toBe("unavailable");
+    expect(noStatus.message).toContain("socket hang up");
+    expect(noStatus.message).not.toContain("HTTP ?");
+  });
+
+  it("keeps HTTP status mapping intact for real HTTP responses", () => {
+    const headers = new Headers();
+    expect(describeFailure(new APIError(401, { message: "bad key" }, undefined, headers)).code).toBe("key-rejected");
+    expect(describeFailure(new APIError(404, { message: "missing" }, undefined, headers)).code).toBe("not-found");
+    expect(describeFailure(new APIError(429, { message: "slow down" }, undefined, headers)).code).toBe("rate-limited");
+    const serverErr = describeFailure(new APIError(503, { message: "oops" }, undefined, headers));
+    expect(serverErr.code).toBe("unavailable");
+    expect(serverErr.message).toContain("HTTP 503");
+    const badReq = describeFailure(new APIError(400, { message: "bad" }, undefined, headers));
+    expect(badReq.code).toBe("failed");
+    expect(badReq.message).toContain("HTTP 400");
+  });
 });

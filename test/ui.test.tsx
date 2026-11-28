@@ -6,7 +6,11 @@ import { act } from "@testing-library/react";
 import { installTestPluginRuntime, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { DevicePanel } from "../app/DevicePanel";
+import { shouldRefetchForEvent } from "../app/hooks";
+import { ModeToggle } from "../app/ModeToggle";
 import { RunsBanner } from "../app/RunsBanner";
+import { CHANGED_CHANNEL } from "../src/channel";
 
 installTestPluginRuntime();
 
@@ -36,6 +40,7 @@ const settle = (ms: number) =>
 
 afterEach(() => {
   vi.useRealTimers();
+  Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
 });
 
 describe("build card", () => {
@@ -86,5 +91,107 @@ describe("build card", () => {
     });
     await settle(50);
     expect(view.container.textContent).toBe("");
+  });
+});
+
+describe("CHANGED_CHANNEL scoping and visibility-aware polling", () => {
+  it("filters realtime payloads by global, thread, devices, and any scopes", () => {
+    expect(shouldRefetchForEvent({ threadId: null, scope: "global" }, { scope: "thread", threadId: "thr_a" })).toBe(false);
+    expect(shouldRefetchForEvent({ threadId: null, scope: "global" }, { threadId: "thr_a" })).toBe(false);
+    expect(shouldRefetchForEvent({ threadId: null, scope: "global" }, { scope: "devices", threadId: null })).toBe(false);
+    expect(shouldRefetchForEvent({ threadId: null, scope: "global" }, { scope: "global", threadId: null })).toBe(true);
+    expect(shouldRefetchForEvent({ threadId: null, scope: "global" }, { threadId: null })).toBe(true);
+
+    expect(shouldRefetchForEvent({ threadId: null, scope: "any" }, { scope: "thread", threadId: "thr_a" })).toBe(true);
+    expect(shouldRefetchForEvent({ threadId: "thr_a" }, { scope: "thread", threadId: "thr_b" })).toBe(false);
+    expect(shouldRefetchForEvent({ threadId: "thr_a" }, { scope: "thread", threadId: "thr_a" })).toBe(true);
+    expect(shouldRefetchForEvent({ threadId: "thr_a" }, { scope: "devices", threadId: null })).toBe(true);
+    expect(shouldRefetchForEvent({ threadId: "thr_a" }, { scope: "global", threadId: null })).toBe(true);
+  });
+
+  it("does not refetch overview in ModeToggle on per-thread publishes, only on global changes", async () => {
+    let overviewCalls = 0;
+    const view = renderSlot({ component: ModeToggle }, {}, {
+      composer: { scope: { kind: "thread", threadId: "thr_a" } as never },
+      rpc: {
+        overview: async () => {
+          overviewCalls += 1;
+          return { connected: true, keySource: "env", error: null };
+        },
+        thread_mode: async () => ({ on: false }),
+      } as never,
+    });
+    await settle(30);
+    expect(overviewCalls).toBe(1);
+
+    // Per-thread activity for this or any other thread must not refetch overview.
+    await view.emitRealtime(CHANGED_CHANNEL, { scope: "thread", threadId: "thr_a" });
+    await view.emitRealtime(CHANGED_CHANNEL, { scope: "thread", threadId: "thr_b" });
+    await view.emitRealtime(CHANGED_CHANNEL, { threadId: "thr_c" });
+    await settle(30);
+    expect(overviewCalls).toBe(1);
+
+    // Global config change refetches overview.
+    await view.emitRealtime(CHANGED_CHANNEL, { scope: "global", threadId: null });
+    await settle(30);
+    expect(overviewCalls).toBe(2);
+  });
+
+  it("pauses DevicePanel 10s polling when document is hidden and resumes when visible", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    let stateCalls = 0;
+    let overviewCalls = 0;
+    const view = renderSlot({ component: DevicePanel }, { threadId: "thr_dev" }, {
+      rpc: {
+        overview: async () => {
+          overviewCalls += 1;
+          return { connected: true, keySource: "env", error: null };
+        },
+        thread_state: async () => {
+          stateCalls += 1;
+          return { devices: [], starting: [], error: null };
+        },
+        thread_mode: async () => ({ on: false }),
+      } as never,
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(stateCalls).toBe(1);
+    expect(overviewCalls).toBe(1);
+
+    // Per-thread publish does not refetch overview in DevicePanel either.
+    await view.emitRealtime(CHANGED_CHANNEL, { scope: "thread", threadId: "thr_other" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(overviewCalls).toBe(1);
+    expect(stateCalls).toBe(1);
+
+    // While visible, 10s poll runs.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(stateCalls).toBe(2);
+
+    // Hide document: polling pauses completely (0 calls over 30s).
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(stateCalls).toBe(2);
+
+    // Visible again: immediate refresh + resumes 10s interval.
+    Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+    });
+    expect(stateCalls).toBe(3);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(stateCalls).toBe(4);
   });
 });

@@ -20,7 +20,7 @@ import { experimental_PluginRpcRefusal, type BbPluginApi } from "@get-bb/plugin-
 
 import { CAPS, PROVIDER_IDS, agentEnv, agentInstructions } from "./src/agent";
 import { createBuildFollower } from "./src/builds";
-import type { ThreadState } from "./src/cleanup";
+import { handleThreadGone, type ThreadState } from "./src/cleanup";
 import { limrunCli } from "./src/cli";
 import { CHANGED_CHANNEL, rpcContract } from "./src/contract";
 import { defaultKeyEnvironment, resolveApiKey } from "./src/key";
@@ -111,7 +111,12 @@ export default async function plugin(bb: BbPluginApi) {
 
   const runs = createRunStore(db);
   const modes = createModeStore(db);
-  const publish = (threadId: string | null) => bb.realtime.publish(CHANGED_CHANNEL, { threadId });
+  const publish = (threadId: string | null, scope?: "global" | "thread" | "devices") =>
+    bb.realtime.publish(CHANGED_CHANNEL, {
+      scope: scope ?? (threadId === null ? "devices" : "thread"),
+      threadId,
+    });
+  const publishGlobal = () => publish(null, "global");
 
   async function threadState(threadId: string): Promise<ThreadState> {
     try {
@@ -158,6 +163,7 @@ export default async function plugin(bb: BbPluginApi) {
     isOn: (threadId: string) => modes.isOn(threadId),
     verifyToken: (token: string) => verifyThreadToken(secret, token),
     changed: (threadId: string) => {
+      service.noteThreadDevice(threadId);
       service.changed(threadId);
       refreshFollower();
     },
@@ -213,8 +219,8 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.rpc.register(rpcContract, {
-    async overview() {
-      const connection = await service.connection();
+    async overview(input) {
+      const connection = await service.connection({ fresh: input?.fresh === true });
       return connection;
     },
     async set_api_key({ key }) {
@@ -224,12 +230,14 @@ export default async function plugin(bb: BbPluginApi) {
         return { connected: false, error: describeFailure(cause).message };
       }
       await settings.experimental_set({ apiKey: key });
-      publish(null);
+      service.invalidateConnection();
+      publishGlobal();
       return { connected: true, error: null };
     },
     async clear_api_key() {
       await settings.experimental_set({ apiKey: null });
-      publish(null);
+      service.invalidateConnection();
+      publishGlobal();
       return { cleared: true };
     },
     thread_mode: ({ threadId }) => ({ on: modes.isOn(threadId) }),
@@ -287,17 +295,15 @@ export default async function plugin(bb: BbPluginApi) {
   bb.cli.register(limrunCli({ service, isOn: (threadId) => modes.isOn(threadId) }));
 
   const onGone = (reason: string, forget: boolean) => async ({ thread }: { thread: { id: string } }) => {
-    if (forget) modes.forget(thread.id);
-    try {
-      await service.threadGone(thread.id, reason);
-    } catch (cause) {
-      log.warn("could not stop a thread's devices", {
-        threadId: thread.id,
-        reason,
-        error: cause instanceof Error ? cause.message : String(cause),
-      });
-    }
-    refreshFollower();
+    await handleThreadGone(thread.id, reason, forget, {
+      isKnownMode: (id) => modes.known(id),
+      forgetMode: (id) => modes.forget(id),
+      hasRuns: (id) => runs.forThread(id, 1).length > 0,
+      hasKnownDevice: (id) => service.hasKnownDevice(id),
+      threadGone: (id, why) => service.threadGone(id, why),
+      refreshFollower,
+      log,
+    });
   };
   bb.events.on("thread.archived", onGone("thread archived", false));
   bb.events.on("thread.deleted", onGone("thread deleted", true));

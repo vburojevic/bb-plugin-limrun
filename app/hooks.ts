@@ -26,15 +26,51 @@ export function useNow(active: boolean, everyMs = 1000): number {
   return now;
 }
 
+export interface ChangedPayload {
+  threadId?: string | null;
+  scope?: "global" | "thread" | "devices";
+}
+
+export type QueryScope = "global" | "any";
+
 /**
- * One RPC read, refetched on the plugin's change signal for `threadId` (or
- * any thread when `threadId` is null) and, optionally, on a timer. Devices an
- * agent starts through the proxy signal at once, but devices that end on their
- * own (Limrun's idle timeout) send none, so the panel also polls while open.
+ * Decides whether a realtime event on `CHANGED_CHANNEL` should trigger a
+ * refetch for a query:
+ * - Global queries (`scope: "global"`, or `threadId: null` without `"any"`)
+ *   refetch only on global connection/config events (`scope === "global"` or
+ *   legacy `{ threadId: null }`), never on per-thread activity.
+ * - `"any"` queries (the org overview page) refetch on every event.
+ * - Thread-scoped queries refetch on their own thread, global, or sweep events.
+ */
+export function shouldRefetchForEvent(
+  options: { threadId: string | null; scope?: QueryScope },
+  payload: unknown,
+): boolean {
+  const event = (payload ?? null) as ChangedPayload | null;
+  const changed = event?.threadId ?? null;
+  const isGlobal = event?.scope === "global" || (event?.scope === undefined && changed === null);
+
+  if (options.scope === "any") return true;
+  if (options.scope === "global" || options.threadId === null) {
+    return isGlobal;
+  }
+  return isGlobal || changed === null || changed === options.threadId;
+}
+
+/**
+ * One RPC read, refetched on matching plugin change signals and, optionally,
+ * on a visibility-aware timer that pauses while the document is hidden or
+ * `pollPaused` is true.
  */
 export function useLimrunQuery<T>(
   load: () => Promise<T>,
-  options: { threadId: string | null; pollMs?: number; deps: unknown[] },
+  options: {
+    threadId: string | null;
+    scope?: QueryScope;
+    pollMs?: number;
+    pollPaused?: boolean;
+    deps: unknown[];
+  },
 ) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -66,17 +102,40 @@ export function useLimrunQuery<T>(
   }, [refetch]);
 
   useRealtime(CHANGED_CHANNEL, (payload: unknown) => {
-    const changed = (payload as { threadId?: string | null } | null)?.threadId ?? null;
-    if (options.threadId === null || changed === null || changed === options.threadId) refetch();
+    if (shouldRefetchForEvent({ threadId: options.threadId, scope: options.scope }, payload)) {
+      refetch();
+    }
   });
 
   useEffect(() => {
-    if (!options.pollMs) return;
-    const timer = setInterval(() => {
-      if (document.visibilityState === "visible") refetch();
-    }, options.pollMs);
-    return () => clearInterval(timer);
-  }, [options.pollMs, refetch]);
+    if (!options.pollMs || options.pollPaused) return;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (timer !== null || document.visibilityState === "hidden") return;
+      timer = setInterval(() => {
+        if (document.visibilityState !== "hidden") refetch();
+      }, options.pollMs);
+    };
+    const stop = () => {
+      if (timer === null) return;
+      clearInterval(timer);
+      timer = null;
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        stop();
+      } else {
+        refetch();
+        start();
+      }
+    };
+    start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [options.pollMs, options.pollPaused, refetch]);
 
   return { data, error, refetch };
 }
