@@ -7,11 +7,13 @@
  * - `stopThreadDevices` runs on `thread.archived` and `thread.deleted`. It
  *   deletes every live instance labeled with that thread, whoever started it.
  * - `sweep` runs at startup and on a schedule, because bb does not replay
- *   events a plugin missed while it was unloaded. It only considers devices
- *   this installation labeled (`bb-install`), so it never stops a device
- *   another bb or another person in the same Limrun org owns.
+ *   events a plugin missed while it was unloaded. It stops devices this
+ *   installation labeled (`bb-install`) whose thread is archived or gone, and
+ *   CLI-labeled devices (`bb-thread` without `bb-install`) whose thread is
+ *   confirmed archived or previously known to this bb instance, while seeding
+ *   active `bb-thread` owners and never touching another bb's devices.
  */
-import { INSTALL_LABEL, threadSelector } from "./labels";
+import { threadSelector } from "./labels";
 import type { Device, DeviceKind, LimrunGateway } from "./limrun";
 
 export type ThreadState = "open" | "archived" | "gone" | "unknown";
@@ -21,16 +23,40 @@ export interface CleanupLog {
   warn(message: string, data?: Record<string, unknown>): void;
 }
 
+export interface RemoveResult {
+  stopped: number;
+  failed: number;
+  failedThreads: Set<string>;
+}
+
+export interface SweepOptions {
+  /** Called for live devices whose thread is confirmed open in this bb instance. */
+  onOpenThread?: (threadId: string) => void;
+  /** True when this bb instance previously owned or tracked `threadId`. */
+  isKnownThread?: (threadId: string) => boolean;
+  /** Called for threads whose doomed devices all stopped without failure. */
+  onStoppedThread?: (threadId: string) => void;
+}
+
 const KINDS: DeviceKind[] = ["ios", "xcode"];
 
-async function removeAll(gateway: LimrunGateway, devices: Device[], log: CleanupLog, reason: string) {
+async function removeAll(
+  gateway: LimrunGateway,
+  devices: Device[],
+  log: CleanupLog,
+  reason: string,
+): Promise<RemoveResult> {
   let stopped = 0;
+  let failed = 0;
+  const failedThreads = new Set<string>();
   for (const device of devices) {
     try {
       await gateway.remove(device.kind, device.id);
       stopped += 1;
       log.info("stopped device", { id: device.id, kind: device.kind, threadId: device.threadId, reason });
     } catch (cause) {
+      failed += 1;
+      if (device.threadId !== null) failedThreads.add(device.threadId);
       log.warn("could not stop device", {
         id: device.id,
         kind: device.kind,
@@ -38,7 +64,18 @@ async function removeAll(gateway: LimrunGateway, devices: Device[], log: Cleanup
       });
     }
   }
-  return stopped;
+  return { stopped, failed, failedThreads };
+}
+
+export async function stopThreadDevicesDetailed(
+  gateway: LimrunGateway,
+  threadId: string,
+  log: CleanupLog,
+  reason: string,
+): Promise<RemoveResult> {
+  const selector = threadSelector(threadId);
+  const lists = await Promise.all(KINDS.map((kind) => gateway.list(kind, { labelSelector: selector, live: true })));
+  return removeAll(gateway, lists.flat(), log, reason);
 }
 
 export async function stopThreadDevices(
@@ -47,9 +84,7 @@ export async function stopThreadDevices(
   log: CleanupLog,
   reason: string,
 ): Promise<number> {
-  const selector = threadSelector(threadId);
-  const lists = await Promise.all(KINDS.map((kind) => gateway.list(kind, { labelSelector: selector, live: true })));
-  return removeAll(gateway, lists.flat(), log, reason);
+  return (await stopThreadDevicesDetailed(gateway, threadId, log, reason)).stopped;
 }
 
 export async function sweep(
@@ -57,29 +92,46 @@ export async function sweep(
   installId: string,
   threadState: (threadId: string) => Promise<ThreadState>,
   log: CleanupLog,
-  onOpenThread?: (threadId: string) => void,
+  options: SweepOptions = {},
 ): Promise<number> {
-  const selector = `${INSTALL_LABEL}=${installId}`;
-  const lists = await Promise.all(KINDS.map((kind) => gateway.list(kind, { labelSelector: selector, live: true })));
+  const lists = await Promise.all(KINDS.map((kind) => gateway.list(kind, { live: true })));
   const devices = lists.flat();
   const states = new Map<string, ThreadState>();
   const doomed: Device[] = [];
+  const doomedThreads = new Set<string>();
   for (const device of devices) {
-    // A device labeled by this install but naming no thread is the person's
-    // own; leave it.
-    if (device.threadId === null || device.installId !== installId) continue;
+    // Unlabeled personal devices and devices explicitly owned by another bb install are off-limits.
+    if (device.threadId === null) continue;
+    if (device.installId !== null && device.installId !== installId) continue;
     let state = states.get(device.threadId);
     if (state === undefined) {
       state = await threadState(device.threadId);
       states.set(device.threadId, state);
     }
-    if (state === "archived" || state === "gone") {
-      doomed.push(device);
-    } else if (state === "open") {
-      onOpenThread?.(device.threadId);
+    if (device.installId === installId) {
+      if (state === "archived" || state === "gone") {
+        doomed.push(device);
+        doomedThreads.add(device.threadId);
+      } else if (state === "open") {
+        options.onOpenThread?.(device.threadId);
+      }
+    } else {
+      // CLI/MCP device with `bb-thread` only (no `bb-install`).
+      // Never delete on an unconfirmed 404 ("gone") because another bb install in
+      // the same Limrun org may own that thread id.
+      if (state === "archived" || (state === "gone" && options.isKnownThread?.(device.threadId) === true)) {
+        doomed.push(device);
+        doomedThreads.add(device.threadId);
+      } else if (state === "open") {
+        options.onOpenThread?.(device.threadId);
+      }
     }
   }
-  return removeAll(gateway, doomed, log, "sweep");
+  const result = await removeAll(gateway, doomed, log, "sweep");
+  for (const threadId of doomedThreads) {
+    if (!result.failedThreads.has(threadId)) options.onStoppedThread?.(threadId);
+  }
+  return result.stopped;
 }
 
 export interface ThreadGoneDeps {

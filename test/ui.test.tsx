@@ -194,4 +194,32 @@ describe("CHANGED_CHANNEL scoping and visibility-aware polling", () => {
     });
     expect(stateCalls).toBe(4);
   });
+
+  it("skips realtime thread_state refetches in DevicePanel while tab is hidden (pollPaused)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    let stateCalls = 0;
+    const view = renderSlot({ component: DevicePanel }, { threadId: "thr_hidden_tab" }, {
+      tabVisible: false,
+      rpc: {
+        overview: async () => ({ connected: true, keySource: "env", error: null }),
+        thread_state: async () => {
+          stateCalls += 1;
+          return { devices: [], starting: [], error: null };
+        },
+        thread_mode: async () => ({ on: true }),
+      } as never,
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(stateCalls).toBe(1);
+
+    // Active build publishes on this thread and polling time passes: hidden tab makes 0 extra calls.
+    await view.emitRealtime(CHANGED_CHANNEL, { scope: "thread", threadId: "thr_hidden_tab" });
+    await view.emitRealtime(CHANGED_CHANNEL, { scope: "thread", threadId: "thr_hidden_tab" });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(stateCalls).toBe(1);
+  });
 });

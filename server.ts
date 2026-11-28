@@ -25,7 +25,7 @@ import { limrunCli } from "./src/cli";
 import { CHANGED_CHANNEL, rpcContract } from "./src/contract";
 import { defaultKeyEnvironment, resolveApiKey } from "./src/key";
 import { LimrunFailure, createLimrunGateway, describeFailure } from "./src/limrun";
-import { MODE_MIGRATIONS, createModeStore, isNewThreadStart } from "./src/mode";
+import { MODE_MIGRATIONS, OWNED_THREAD_MIGRATIONS, createModeStore, createOwnedThreadStore, isNewThreadStart } from "./src/mode";
 import { PROXY_ROUTE, handleProxy, signThreadToken, verifyThreadToken } from "./src/proxy";
 import { MIGRATIONS, createRunStore } from "./src/runs";
 import { createService } from "./src/service";
@@ -74,7 +74,12 @@ async function guarded<T>(work: () => Promise<T>): Promise<T> {
 export default async function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   // Order is permanent: run migrations first (v0.1 shipped the first three).
-  bb.storage.migrate(db, [...MIGRATIONS.slice(0, 3), ...MODE_MIGRATIONS, ...MIGRATIONS.slice(3)]);
+  bb.storage.migrate(db, [
+    ...MIGRATIONS.slice(0, 3),
+    ...MODE_MIGRATIONS,
+    ...MIGRATIONS.slice(3),
+    ...OWNED_THREAD_MIGRATIONS,
+  ]);
 
   // v0.1 put a lim shim in the data dir; v0.2 retires it.
   await rm(join(dirname(db.name), "shim"), { recursive: true, force: true }).catch(() => {});
@@ -111,6 +116,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   const runs = createRunStore(db);
   const modes = createModeStore(db);
+  const ownedThreads = createOwnedThreadStore(db);
   const publish = (threadId: string | null, scope?: "global" | "thread" | "devices") =>
     bb.realtime.publish(CHANGED_CHANNEL, {
       scope: scope ?? (threadId === null ? "devices" : "thread"),
@@ -143,7 +149,17 @@ export default async function plugin(bb: BbPluginApi) {
     threadState,
     publish,
     log,
+    ownedThreads,
+    isKnownThread: (threadId) => modes.known(threadId) || runs.forThread(threadId, 1).length > 0,
   });
+
+  const unsubSettings: unknown = settings.onChange(() => {
+    service.invalidateConnection();
+    publishGlobal();
+  });
+  if (typeof unsubSettings === "function") {
+    bb.onDispose(unsubSettings as () => void);
+  }
 
   const follower = createBuildFollower({
     gateway: service.gateway,

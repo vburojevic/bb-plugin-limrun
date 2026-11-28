@@ -2,7 +2,7 @@
  * Everything the plugin does, behind one object the RPC handlers, the CLI and
  * the lifecycle events share. server.ts only wires it to bb.
  */
-import { stopThreadDevices, sweep, type CleanupLog, type ThreadState } from "./cleanup";
+import { stopThreadDevicesDetailed, sweep, type CleanupLog, type ThreadState } from "./cleanup";
 import type { ResolvedKey } from "./key";
 import { INSTALL_LABEL, isThreadId, ownedLabels, threadSelector } from "./labels";
 import {
@@ -15,6 +15,7 @@ import {
   type StreamCredentials,
   type Usage,
 } from "./limrun";
+import type { OwnedThreadStore } from "./mode";
 import type { Run, RunStore } from "./runs";
 
 export interface Connection {
@@ -40,12 +41,16 @@ export interface ServiceDeps {
   /** Tells open panels and cards that a thread's devices or runs changed. */
   publish: (threadId: string | null) => void;
   log: CleanupLog;
+  ownedThreads?: OwnedThreadStore;
+  /** True when this bb instance knows the thread from modes or runs. */
+  isKnownThread?: (threadId: string) => boolean;
   now?: () => number;
 }
 
 const NO_KEY = "No Limrun API key yet. Paste one on bb's Limrun page.";
 const DEVICE_CACHE_MS = 4_000;
 export const CONNECTION_CACHE_MS = 60_000;
+export const CONNECTION_ERROR_CACHE_MS = 5_000;
 
 function isLive(device: Device): boolean {
   return (LIVE_STATES as readonly string[]).includes(device.state);
@@ -62,8 +67,8 @@ export function createService(deps: ServiceDeps) {
   let gatewayFor: { key: string; gateway: LimrunGateway } | null = null;
   const deviceCache = new Map<string, { at: number; devices: Device[] }>();
   const starting = new Map<string, Promise<Device>>();
-  const ownedThreads = new Set<string>();
-  let connectionCache: { at: number; value: Connection } | null = null;
+  const ownedThreads: OwnedThreadStore = deps.ownedThreads ?? new Set<string>();
+  let connectionCache: { at: number; ttlMs: number; value: Connection } | null = null;
   let connectionInFlight: Promise<Connection> | null = null;
   let connectionEpoch = 0;
 
@@ -123,7 +128,7 @@ export function createService(deps: ServiceDeps) {
     async connection(options?: { fresh?: boolean }): Promise<Connection> {
       const fresh = options?.fresh === true;
       if (!fresh) {
-        if (connectionCache !== null && now() - connectionCache.at < CONNECTION_CACHE_MS) {
+        if (connectionCache !== null && now() - connectionCache.at < connectionCache.ttlMs) {
           return connectionCache.value;
         }
         if (connectionInFlight !== null) {
@@ -137,19 +142,33 @@ export function createService(deps: ServiceDeps) {
       const run = async (): Promise<Connection> => {
         try {
           const resolved = await deps.resolveKey();
-          let value: Connection;
+          if (epoch !== connectionEpoch) {
+            return (
+              connectionCache?.value ??
+              (connectionInFlight !== null ? await connectionInFlight : null) ?? {
+                connected: false,
+                keySource: null,
+                error: NO_KEY,
+              }
+            );
+          }
           if (resolved === null) {
-            value = { connected: false, keySource: null, error: NO_KEY };
-          } else {
-            try {
-              await gatewayForResolved(resolved).list("ios", { live: true, max: 1 });
-              value = { connected: true, keySource: resolved.source, error: null };
-            } catch (cause) {
-              value = { connected: false, keySource: resolved.source, error: describeFailure(cause).message };
-            }
+            // Do not cache NO_KEY: zero HTTP calls, and caching would delay picking up `lim login`.
+            return { connected: false, keySource: null, error: NO_KEY };
+          }
+          let value: Connection;
+          try {
+            await gatewayForResolved(resolved).list("ios", { live: true, max: 1 });
+            value = { connected: true, keySource: resolved.source, error: null };
+          } catch (cause) {
+            value = { connected: false, keySource: resolved.source, error: describeFailure(cause).message };
           }
           if (epoch === connectionEpoch) {
-            connectionCache = { at: now(), value };
+            connectionCache = {
+              at: now(),
+              ttlMs: value.connected ? CONNECTION_CACHE_MS : CONNECTION_ERROR_CACHE_MS,
+              value,
+            };
           }
           return value;
         } finally {
@@ -296,15 +315,24 @@ export function createService(deps: ServiceDeps) {
     /** `thread.archived` and `thread.deleted`. */
     async threadGone(threadId: string, reason: string): Promise<number> {
       if (!isThreadId(threadId)) return 0;
-      const stopped = await stopThreadDevices(await gateway(), threadId, deps.log, reason);
-      if (isStarting(threadId).length === 0) ownedThreads.delete(threadId);
+      const { stopped, failed } = await stopThreadDevicesDetailed(await gateway(), threadId, deps.log, reason);
+      if (failed === 0 && isStarting(threadId).length === 0) {
+        ownedThreads.delete(threadId);
+      } else if (failed > 0) {
+        // Keep the thread marked so a follow-up `thread.deleted` or `sweep()` retries.
+        ownedThreads.add(threadId);
+      }
       if (stopped > 0) changed(threadId);
       return stopped;
     },
 
     async sweep(): Promise<number> {
-      const stopped = await sweep(await gateway(), deps.installId, deps.threadState, deps.log, (threadId) => {
-        ownedThreads.add(threadId);
+      const stopped = await sweep(await gateway(), deps.installId, deps.threadState, deps.log, {
+        onOpenThread: (threadId) => ownedThreads.add(threadId),
+        isKnownThread: (threadId) => ownedThreads.has(threadId) || (deps.isKnownThread?.(threadId) ?? false),
+        onStoppedThread: (threadId) => {
+          if (isStarting(threadId).length === 0) ownedThreads.delete(threadId);
+        },
       });
       if (stopped > 0) changed(null);
       return stopped;

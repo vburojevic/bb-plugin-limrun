@@ -411,7 +411,17 @@ export function FlatStreamView({
     };
   }, []);
 
+  const resetInputState = () => {
+    if (wheelStateRef.current !== null) {
+      window.clearTimeout(wheelStateRef.current.endTimer);
+      wheelStateRef.current = null;
+    }
+    activePointersRef.current.clear();
+    twoFingerRef.current = null;
+  };
+
   useEffect(() => {
+    resetInputState();
     lastSizeRef.current = null;
     setVideoStyle({});
   }, [url]);
@@ -423,6 +433,7 @@ export function FlatStreamView({
       sessionId,
       autoReconnect,
       onStateChange: (state) => {
+        if (!state.controlReady) resetInputState();
         if (
           state.videoReady ||
           state.connection === "idle" ||
@@ -440,6 +451,7 @@ export function FlatStreamView({
     const detach = videoRef.current ? stream.attachVideo(videoRef.current) : undefined;
     stream.start();
     return () => {
+      resetInputState();
       stream.dispose();
       detach?.();
       streamRef.current = null;
@@ -488,6 +500,10 @@ export function FlatStreamView({
   }, [url]);
 
   const handlePointer = (event: MouseEvent<HTMLDivElement> | TouchEvent<HTMLDivElement>) => {
+    const target = event.target as Element | null;
+    if (target !== null && typeof target.closest === "function" && target.closest("button")) {
+      return;
+    }
     event.preventDefault();
     event.stopPropagation();
     const geom = getGeometry();
@@ -498,7 +514,11 @@ export function FlatStreamView({
         setAltPreview(null);
       }
     }
-    if (!streamRef.current?.getState().controlReady || !videoRef.current || !geom) return;
+    if (!streamRef.current?.getState().controlReady) {
+      resetInputState();
+      return;
+    }
+    if (!videoRef.current || !geom) return;
 
     if ("touches" in event) {
       const touches = event.touches;

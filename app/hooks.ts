@@ -76,6 +76,8 @@ export function useLimrunQuery<T>(
   const [error, setError] = useState<string | null>(null);
   const loadRef = useRef(load);
   loadRef.current = load;
+  const pausedRef = useRef(options.pollPaused === true);
+  pausedRef.current = options.pollPaused === true;
   // Every fetch gets a number; only the newest one may set state, so an
   // answer for the previous thread never lands in the next one.
   const generation = useRef(0);
@@ -102,6 +104,7 @@ export function useLimrunQuery<T>(
   }, [refetch]);
 
   useRealtime(CHANGED_CHANNEL, (payload: unknown) => {
+    if (pausedRef.current) return;
     if (shouldRefetchForEvent({ threadId: options.threadId, scope: options.scope }, payload)) {
       refetch();
     }

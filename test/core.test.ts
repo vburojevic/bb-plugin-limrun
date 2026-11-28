@@ -11,10 +11,10 @@ import { handleThreadGone, stopThreadDevices, sweep } from "../src/cleanup";
 import { parseLimConfig, resolveApiKey } from "../src/key";
 import { threadOf } from "../src/labels";
 import { describeFailure, type LimrunGateway } from "../src/limrun";
-import { MODE_MIGRATIONS, createModeStore } from "../src/mode";
+import { MODE_MIGRATIONS, OWNED_THREAD_MIGRATIONS, createModeStore, createOwnedThreadStore } from "../src/mode";
 import { MIGRATIONS, createRunStore, statusOf, LOST_AFTER_MS } from "../src/runs";
 import { limrunCli } from "../src/cli";
-import { CONNECTION_CACHE_MS, createService } from "../src/service";
+import { CONNECTION_CACHE_MS, CONNECTION_ERROR_CACHE_MS, createService } from "../src/service";
 import { createFakeGateway, stored } from "./fake-gateway";
 
 const quiet = { info() {}, warn() {} };
@@ -151,6 +151,42 @@ describe("cleanup", () => {
     expect(store.get("ios_open")?.state).toBe("ready");
     expect(store.get("ios_unknown")?.state).toBe("ready");
     expect(store.get("ios_theirs")?.state).toBe("ready");
+  });
+
+  it("handles CLI-labeled bb-thread devices safely in sweep without touching other installs", async () => {
+    const { gateway, store } = createFakeGateway([
+      // CLI device for a thread confirmed archived in this bb instance.
+      stored({ id: "ios_cli_archived", labels: { "bb-thread": "thr_cli_archived" } }),
+      // CLI device for an active thread in this bb instance (must seed ownedThreads).
+      stored({ id: "ios_cli_open", labels: { "bb-thread": "thr_cli_open" } }),
+      // CLI device for a thread previously known to this bb instance, now deleted.
+      stored({ id: "ios_cli_known_gone", labels: { "bb-thread": "thr_cli_known_gone" } }),
+      // CLI device for a thread ID this bb never heard of (could be another bb in same org!).
+      stored({ id: "ios_cli_other_bb", labels: { "bb-thread": "thr_other_bb" } }),
+      // Unlabeled personal device.
+      stored({ id: "ios_personal", labels: {} }),
+    ]);
+    const states: Record<string, "open" | "archived" | "gone" | "unknown"> = {
+      thr_cli_archived: "archived",
+      thr_cli_open: "open",
+      thr_cli_known_gone: "gone",
+      thr_other_bb: "gone",
+    };
+    const opened: string[] = [];
+    const stoppedThreads: string[] = [];
+    const stopped = await sweep(gateway, "me", async (id) => states[id] ?? "gone", quiet, {
+      onOpenThread: (id) => opened.push(id),
+      isKnownThread: (id) => id === "thr_cli_known_gone",
+      onStoppedThread: (id) => stoppedThreads.push(id),
+    });
+    expect(stopped).toBe(2);
+    expect(store.get("ios_cli_archived")?.state).toBe("terminated");
+    expect(store.get("ios_cli_known_gone")?.state).toBe("terminated");
+    expect(store.get("ios_cli_open")?.state).toBe("ready");
+    expect(store.get("ios_cli_other_bb")?.state).toBe("ready");
+    expect(store.get("ios_personal")?.state).toBe("ready");
+    expect(opened).toEqual(["thr_cli_open"]);
+    expect(stoppedThreads.sort()).toEqual(["thr_cli_archived", "thr_cli_known_gone"]);
   });
 });
 
@@ -335,6 +371,131 @@ describe("service", () => {
     await stalePromise;
     // Cache must still hold the post-invalidation disconnected state, not the stale probe.
     expect((await svc.connection()).connected).toBe(false);
+  });
+
+  it("does not cache NO_KEY, caches probe errors briefly, and guards resolveKey() epoch races", async () => {
+    const db = new Database(":memory:");
+    for (const statement of MIGRATIONS) db.exec(statement);
+    const clock = { now: 1_000_000 };
+    let key: { key: string; source: "bb" | "env" | "lim-config" } | null = null;
+    let shouldFail = false;
+    let listCalls = 0;
+    const fake = createFakeGateway();
+    const svc = createService({
+      resolveKey: async () => key,
+      makeGateway: () => ({
+        ...fake.gateway,
+        async list(kind, options) {
+          listCalls += 1;
+          if (shouldFail) throw new APIConnectionTimeoutError();
+          return fake.gateway.list(kind, options);
+        },
+      }),
+      runs: createRunStore(db),
+      installId: "me",
+      threadTitle: async () => null,
+      threadState: async () => "open",
+      publish: () => {},
+      log: quiet,
+      now: () => clock.now,
+    });
+
+    // NO_KEY is never cached: picking up `lim login` works immediately with zero wait.
+    expect(await svc.connection()).toMatchObject({ connected: false, keySource: null });
+    expect(listCalls).toBe(0);
+    key = { key: "lim_from_login", source: "lim-config" };
+    shouldFail = true;
+    expect(await svc.connection()).toMatchObject({ connected: false, keySource: "lim-config" });
+    expect(listCalls).toBe(1);
+
+    // Transient error is cached for CONNECTION_ERROR_CACHE_MS (5s), not 60s.
+    clock.now += CONNECTION_ERROR_CACHE_MS - 1;
+    expect(await svc.connection()).toMatchObject({ connected: false, keySource: "lim-config" });
+    expect(listCalls).toBe(1);
+
+    shouldFail = false;
+    clock.now += 2;
+    expect(await svc.connection()).toEqual({ connected: true, keySource: "lim-config", error: null });
+    expect(listCalls).toBe(2);
+
+    // Epoch check after resolveKey(): invalidating while resolveKey() is pending must not touch gateway.
+    let releaseResolve!: () => void;
+    let makeGatewayCalls = 0;
+    const svc2 = createService({
+      resolveKey: () =>
+        new Promise((resolve) => {
+          releaseResolve = () => resolve({ key: "lim_stale", source: "bb" });
+        }),
+      makeGateway: () => {
+        makeGatewayCalls += 1;
+        return fake.gateway;
+      },
+      runs: createRunStore(db),
+      installId: "me",
+      threadTitle: async () => null,
+      threadState: async () => "open",
+      publish: () => {},
+      log: quiet,
+    });
+    const pending = svc2.connection();
+    svc2.invalidateConnection();
+    releaseResolve();
+    await pending;
+    expect(makeGatewayCalls).toBe(0);
+  });
+
+  it("persists ownedThreads across reloads and keeps thread marked when a stop fails", async () => {
+    const db = new Database(":memory:");
+    for (const statement of [
+      ...MIGRATIONS.slice(0, 3),
+      ...MODE_MIGRATIONS,
+      ...MIGRATIONS.slice(3),
+      ...OWNED_THREAD_MIGRATIONS,
+    ]) {
+      db.exec(statement);
+    }
+    const seed = createFakeGateway();
+    let failRemoveOnce = true;
+    const flakyGateway: LimrunGateway = {
+      ...seed.gateway,
+      async remove(kind, id) {
+        if (failRemoveOnce) {
+          failRemoveOnce = false;
+          throw new APIConnectionTimeoutError();
+        }
+        return seed.gateway.remove(kind, id);
+      },
+    };
+    const makeSvc = () =>
+      createService({
+        resolveKey: async () => ({ key: "lim_test", source: "env" }),
+        makeGateway: () => flakyGateway,
+        runs: createRunStore(db),
+        installId: "me",
+        threadTitle: async () => "Panel thread",
+        threadState: async () => "open",
+        publish: () => {},
+        log: quiet,
+        ownedThreads: createOwnedThreadStore(db),
+      });
+
+    // Start a device from the panel, then simulate a plugin reload (new service on same db).
+    const svcBeforeReload = makeSvc();
+    const device = await svcBeforeReload.startDevice("thr_persisted", "iphone");
+    expect(svcBeforeReload.hasKnownDevice("thr_persisted")).toBe(true);
+
+    const svcAfterReload = makeSvc();
+    expect(svcAfterReload.hasKnownDevice("thr_persisted")).toBe(true);
+
+    // First cleanup fails to delete the device: thread MUST stay tracked for retry.
+    expect(await svcAfterReload.threadGone("thr_persisted", "thread archived")).toBe(0);
+    expect(svcAfterReload.hasKnownDevice("thr_persisted")).toBe(true);
+    expect(seed.store.get(device.id)?.state).toBe("ready");
+
+    // Retry succeeds and evicts the persisted ownership record.
+    expect(await svcAfterReload.threadGone("thr_persisted", "thread deleted")).toBe(1);
+    expect(svcAfterReload.hasKnownDevice("thr_persisted")).toBe(false);
+    expect(seed.store.get(device.id)?.state).toBe("terminated");
   });
 
   it("fetches ios and xcode lists in parallel in threadState", async () => {

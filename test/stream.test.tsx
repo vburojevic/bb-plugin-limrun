@@ -16,7 +16,7 @@ const hoisted = vi.hoisted(() => {
     attachVideo: vi.fn(() => vi.fn()),
     updateOptions: vi.fn(),
     getState: vi.fn(() => ({
-      connection: "connected" as const,
+      connection: "connected" as string,
       videoReady: true,
       controlReady: true,
       duo: false,
@@ -59,8 +59,16 @@ describe("FlatStreamView", () => {
     vi.clearAllMocks();
   });
 
-  it("attaches video, maps mouse touches and keyboard events, and supports retry", () => {
+  it("attaches video, maps mouse touches and keyboard events, resets input on disconnect, and lets Retry taps click cleanly", () => {
     const states: string[] = [];
+    let controlReady = true;
+    hoisted.mockStream.getState.mockImplementation(() => ({
+      connection: controlReady ? ("connected" as const) : ("reconnecting" as const),
+      videoReady: controlReady,
+      controlReady,
+      duo: false,
+      duoState: null,
+    }));
     const { container, getByRole, unmount } = render(
       <FlatStreamView
         url="wss://fake/ios_1"
@@ -90,6 +98,17 @@ describe("FlatStreamView", () => {
     expect(hoisted.controlMessages).toHaveLength(3);
     expect(document.activeElement).toBe(video);
 
+    // R4: Dropping controlReady mid-drag clears active pointers so reconnect does not emit stale moves.
+    fireEvent.mouseDown(root, { button: 0, clientX: 100, clientY: 200 });
+    expect(hoisted.controlMessages).toHaveLength(4);
+    controlReady = false;
+    act(() => {
+      hoisted.emitState({ connection: "reconnecting", videoReady: false, controlReady: false, duo: false, duoState: null });
+    });
+    controlReady = true;
+    fireEvent.mouseMove(root, { clientX: 120, clientY: 240 });
+    expect(hoisted.controlMessages).toHaveLength(4);
+
     // Keyboard input forwards to sendKeyEvent when video is focused.
     fireEvent.keyDown(video, { key: "a", code: "KeyA", shiftKey: false });
     fireEvent.keyUp(video, { key: "a", code: "KeyA", shiftKey: false });
@@ -98,12 +117,17 @@ describe("FlatStreamView", () => {
       { type: "keyup", code: "KeyA", shiftKey: false, altKey: false, ctrlKey: false, metaKey: false },
     ]);
 
-    // Failed state renders Retry button that calls reconnect().
+    // Failed state renders Retry button; R5: pointer/touch on Retry must NOT call preventDefault.
+    controlReady = false;
     act(() => {
       hoisted.emitState({ connection: "failed", videoReady: false, controlReady: false, duo: false, duoState: null });
     });
     expect(states).toContain("failed");
-    fireEvent.click(getByRole("button", { name: "Retry" }));
+    const retryBtn = getByRole("button", { name: "Retry" });
+    const touchDown = new Event("touchstart", { bubbles: true, cancelable: true });
+    retryBtn.dispatchEvent(touchDown);
+    expect(touchDown.defaultPrevented).toBe(false);
+    fireEvent.click(retryBtn);
     expect(hoisted.mockStream.reconnect).toHaveBeenCalledTimes(1);
 
     // Terminated state renders status banner.
